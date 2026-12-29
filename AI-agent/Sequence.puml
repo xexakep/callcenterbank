@@ -1,0 +1,111 @@
+@startuml
+title Сценарий 3. Эскалация обращения супервизору
+autonumber
+
+actor "Оператор СС" as Operator
+participant "Web Client" as WebClient
+participant "Backend/ API Gateway" as Backend
+participant "CC DB (PostgreSQL)" as PostgreSQL
+participant "ESB (Kafka)" as ESB
+participant "CRM" as CRM
+actor "Супервайзер СС" as Supervisor
+
+' Передача обращения
+Operator -> WebClient: Передача обращения супервизору\n{interactionId, reason}
+WebClient -> Backend: REST POST /interactions/{interactionId}/escalation\nAuthorization: Bearer token, Idempotency-Key: key\n{reason}
+activate Backend
+Backend -> Backend: Проверка токена, прав и параметров
+alt Ошибка запроса или доступа
+    Backend --> WebClient: 400 / 401 / 403 / 404 / 422\n{code, message, details, traceId}
+else Проверки пройдены
+    Backend -> PostgreSQL: SQL BEGIN TRANSACTION
+    activate PostgreSQL
+    Backend -> PostgreSQL: SQL SELECT Interaction FOR UPDATE\n{interactionId}
+    Backend -> PostgreSQL: SQL SELECT IdempotencyKey, InteractionEscalation\n{endpoint, operatorId, key, interactionId}
+    PostgreSQL --> Backend: Данные обращения, ключа и эскалации
+    alt Повтор с тем же ключом и телом
+        Backend -> PostgreSQL: SQL COMMIT
+        Backend --> WebClient: 200 OK EscalationDTO\n{escalationId, interactionId, operatorId, reason,\nsyncStatus, createdAt, resolvedAt, errorCode}
+    else Другой запрос с тем же ключом или эскалация уже существует
+        Backend -> PostgreSQL: SQL ROLLBACK
+        Backend --> WebClient: 409 Conflict\n{code, message, details, traceId}
+    else Состояние обращения не допускает передачу
+        Backend -> PostgreSQL: SQL ROLLBACK
+        Backend --> WebClient: 422 Unprocessable Entity\n{code, message, details, traceId}
+    else Новая эскалация
+        Backend -> PostgreSQL: INSERT InteractionEscalation\n{escalationId, interactionId, operatorId, reason,\nsyncStatus=PENDING_SYNC, createdAt}
+        Backend -> PostgreSQL: INSERT IdempotencyKey\n{endpoint, operatorId, key, requestHash, escalationId}
+        Backend -> PostgreSQL: INSERT OutboxEvent\n{eventId, eventType=InteractionEscalationRequestedEvent,\naggregateId=escalationId, payload, published=false}
+        Backend -> PostgreSQL: SQL COMMIT
+        PostgreSQL --> Backend: COMMIT OK
+        Backend --> WebClient: 202 Accepted EscalationDTO\n{escalationId, interactionId, operatorId, reason,\nsyncStatus=PENDING_SYNC, createdAt, resolvedAt, errorCode}
+        WebClient -> Operator: Ожидание подтверждения CRM
+    end
+    deactivate PostgreSQL
+end
+deactivate Backend
+
+' Асинхронная обработка
+opt Создана новая запись Outbox
+    loop До получения BrokerAck
+        Backend -> PostgreSQL: SQL SELECT OutboxEvent WHERE published=false
+        PostgreSQL --> Backend: OutboxEventDTO {eventId, payload}
+        Backend -> ESB: Outbox Publisher: Publish InteractionEscalationRequestedEvent\nTopic: platform.interactions, Key: interactionId\n{eventId, escalationId, interactionId, operatorId, reason, createdAt}
+        alt Kafka подтвердила публикацию
+            ESB --> Backend: BrokerAck {eventId}
+            Backend -> PostgreSQL: SQL UPDATE OutboxEvent {eventId, published=true}
+        else Нет подтверждения
+            Backend -> PostgreSQL: SQL UPDATE OutboxEvent {published=false, nextRetryAt}
+            ... Ожидание повторной публикации ...
+        end
+    end
+    opt CRM временно недоступна
+        note over ESB, CRM: Сообщение ожидает чтения в Kafka.\nСтатус эскалации остаётся PENDING_SYNC.
+        ... Восстановление CRM ...
+    end
+    ESB ->> CRM: InteractionEscalationRequestedEvent\n{eventId, escalationId, interactionId, operatorId, reason, createdAt}
+    activate CRM
+    CRM -> CRM: Проверка escalationId и состояния обращения
+    alt Передача разрешена
+        CRM -> CRM: Регистрация эскалации {syncStatus=SYNCED}
+    else Окончательный отказ
+        CRM -> CRM: Фиксация отказа {syncStatus=FAILED, errorCode}
+    end
+    CRM ->> ESB: InteractionEscalationResultEvent\nTopic: crm.interactions, Key: interactionId\n{eventId, escalationId, interactionId, syncStatus, resolvedAt, errorCode?}
+    deactivate CRM
+    ESB ->> Backend: InteractionEscalationResultEvent\n{eventId, escalationId, interactionId, syncStatus, resolvedAt, errorCode?}
+    activate Backend
+    Backend -> PostgreSQL: SQL BEGIN TRANSACTION
+    Backend -> PostgreSQL: Проверка ProcessedIncomingEvent и блокировка эскалации\n{eventId, escalationId, interactionId}
+    alt Дубликат или результат уже применён
+        Backend -> PostgreSQL: SQL COMMIT без повторного изменения
+    else Первый результат для PENDING_SYNC
+        Backend -> PostgreSQL: UPDATE InteractionEscalation\n{syncStatus, resolvedAt, errorCode}
+        Backend -> PostgreSQL: INSERT ProcessedIncomingEvent {eventId, deduplicationKey}
+        Backend -> PostgreSQL: SQL COMMIT
+        PostgreSQL --> Backend: COMMIT OK
+        Backend ->> WebClient: WebSocket: EscalationSyncStatusChangedEvent\n{escalationId, interactionId, syncStatus, errorCode}
+        WebClient -> Operator: Отображение результата эскалации
+        opt Эскалация подтверждена CRM
+            WebClient -> Supervisor: Уведомление о новом обращении
+        end
+    end
+    Backend -> ESB: Kafka: Commit offset
+    deactivate Backend
+end
+
+' Получение очереди после входа или переподключения
+Supervisor -> WebClient: Открытие очереди эскалаций
+WebClient -> Backend: REST GET /interaction-escalations\nAuthorization: Bearer token {page, pageSize}
+activate Backend
+Backend -> Backend: Проверка роли и области доступа
+Backend -> PostgreSQL: SQL SELECT доступных эскалаций\n{syncStatus=SYNCED, status != CLOSED, page, pageSize}
+PostgreSQL --> Backend: EscalationDTO[]
+Backend --> WebClient: 200 OK {items[], pagination}
+deactivate Backend
+WebClient -> Supervisor: Отображение очереди
+Supervisor -> WebClient: Выбор обращения {interactionId}
+WebClient -> Backend: REST GET /interactions/{interactionId}
+Backend --> WebClient: 200 OK InteractionDTO
+WebClient -> Supervisor: Отображение карточки обращения и причины передачи
+@enduml
